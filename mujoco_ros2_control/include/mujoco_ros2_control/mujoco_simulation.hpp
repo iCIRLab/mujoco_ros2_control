@@ -38,6 +38,11 @@
 #include <rosgraph_msgs/msg/clock.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/point.hpp>
+#include <sensor_msgs/msg/joint_state.hpp>
+#include <std_msgs/msg/float32.hpp>
+#include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <mujoco_ros2_control_msgs/msg/joint_set.hpp>
 
 #include "glfw_adapter.h"  // for mj::GlfwAdapter
 #include "simulate.h"      // must be on your include path, handled by CMake
@@ -265,6 +270,24 @@ private:
   rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr click_pos_pub_;
   rclcpp::Publisher<geometry_msgs::msg::Point>::SharedPtr click_selpnt_pub_;
   int last_selected_body_{ 0 };
+
+  // mujoco_ros_interface publishers/subscribers
+  rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr ros_joint_state_pub_;
+  rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr ros_rsp_joint_state_pub_;  // arm-only for RSP
+  rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr ros_sim_time_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr ros_sim_command_pub_;
+  rclcpp::Subscription<mujoco_ros2_control_msgs::msg::JointSet>::SharedPtr ros_joint_set_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr ros_sim_command_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr ros_sim_run_sub_;
+
+  std::vector<double> custom_ctrl_;
+  std::atomic<bool> custom_ctrl_received_{ false };
+  std::mutex custom_ctrl_mutex_;
+
+  sensor_msgs::msg::JointState ros_joint_state_msg_;
+  sensor_msgs::msg::JointState ros_rsp_joint_state_msg_;  // arm-only for RSP
+  int ros_arm_joint_count_{ 0 };
+  bool ros_interface_ready_{ false };
 
   // Primary clock publisher for the world
   std::shared_ptr<rclcpp::Publisher<rosgraph_msgs::msg::Clock>> clock_publisher_;

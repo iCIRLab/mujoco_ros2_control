@@ -36,6 +36,8 @@
 #include <rclcpp/rclcpp.hpp>
 #include <realtime_tools/realtime_publisher.hpp>
 #include <rosgraph_msgs/msg/clock.hpp>
+#include <geometry_msgs/msg/pose.hpp>
+#include <geometry_msgs/msg/point.hpp>
 
 #include "glfw_adapter.h"  // for mj::GlfwAdapter
 #include "simulate.h"      // must be on your include path, handled by CMake
@@ -258,6 +260,11 @@ private:
   // Threads for rendering physics and the UI simulation
   std::thread physics_thread_;
   std::thread ui_thread_;
+
+  // Click publishers for pick-and-place
+  rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr click_pos_pub_;
+  rclcpp::Publisher<geometry_msgs::msg::Point>::SharedPtr click_selpnt_pub_;
+  int last_selected_body_{ 0 };
 
   // Primary clock publisher for the world
   std::shared_ptr<rclcpp::Publisher<rosgraph_msgs::msg::Clock>> clock_publisher_;

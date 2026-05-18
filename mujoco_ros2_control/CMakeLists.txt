@@ -14,6 +14,7 @@ find_package(control_toolbox REQUIRED)
 find_package(hardware_interface REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
@@ -173,6 +174,7 @@ PUBLIC
   rclcpp_lifecycle::rclcpp_lifecycle
   ${nav_msgs_TARGETS}
   ${sensor_msgs_TARGETS}
+  ${geometry_msgs_TARGETS}
   ${mujoco_ros2_control_msgs_TARGETS}
   pluginlib::pluginlib
   fmt::fmt

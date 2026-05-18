@@ -593,6 +593,10 @@ bool MujocoSimulation::initialize(rclcpp::Node::SharedPtr node, const std::strin
   // Load the model and data prior to hw registration and starting the physics thread
   sim_->LoadMessage(model_path_.c_str());
 
+  // Click publishers for pick-and-place
+  click_pos_pub_ = node_->create_publisher<geometry_msgs::msg::Pose>("/mujoco_ros/click_pos", 1);
+  click_selpnt_pub_ = node_->create_publisher<geometry_msgs::msg::Point>("/mujoco_ros/click_selpnt", 1);
+
   // Time publisher will be pushed from the physics_thread_
   RCLCPP_INFO(get_logger(), "Constructing clock publisher.");
   clock_publisher_ = node_->create_publisher<rosgraph_msgs::msg::Clock>("/clock", 1);
@@ -1278,6 +1282,26 @@ void MujocoSimulation::update_sim_display()
   sim_->user_texts_new_.clear();
   sim_->user_texts_new_.emplace_back(mjFONT_NORMAL, mjGRID_TOPRIGHT, "Status\nSteps",
                                      status + "\n" + std::to_string(step_count_.load()));
+
+  // 더블클릭으로 body가 선택되면 click_pos 퍼블리시
+  int sel = pert_.select;
+  if (sel > 0 && sel != last_selected_body_ && mj_data_ != nullptr) {
+    const mjtNum* xpos = mj_data_->xpos + 3 * sel;
+
+    auto pose_msg = geometry_msgs::msg::Pose();
+    pose_msg.position.x = xpos[0];
+    pose_msg.position.y = xpos[1];
+    pose_msg.position.z = xpos[2];
+    pose_msg.orientation.w = 1.0;
+    click_pos_pub_->publish(pose_msg);
+
+    auto point_msg = geometry_msgs::msg::Point();
+    point_msg.x = xpos[0];
+    point_msg.y = xpos[1];
+    point_msg.z = xpos[2];
+    click_selpnt_pub_->publish(point_msg);
+  }
+  last_selected_body_ = sel;
 }
 
 }  // namespace mujoco_ros2_control

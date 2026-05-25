@@ -619,15 +619,9 @@ bool MujocoSimulation::initialize(rclcpp::Node::SharedPtr node, const std::strin
       [this](const mujoco_ros2_control_msgs::msg::JointSet::SharedPtr msg) {
         if (msg->mode == 1) {
           std::lock_guard<std::mutex> lock(custom_ctrl_mutex_);
-          const int arm_dof = 7;
           for (int i = 0; i < (int)custom_ctrl_.size(); i++) {
-            if (i < arm_dof) {
-              // 팔 관절: torque 직접 사용
-              custom_ctrl_[i] = (i < (int)msg->torque.size()) ? msg->torque[i] : 0.0;
-            } else {
-              // 그리퍼 관절: position actuator이므로 position[] 필드 사용
-              custom_ctrl_[i] = (i < (int)msg->position.size()) ? msg->position[i] : 0.0;
-            }
+            // 모든 관절(팔+그리퍼): torque 필드를 ctrl로 사용 (motor actuator)
+            custom_ctrl_[i] = (i < (int)msg->torque.size()) ? msg->torque[i] : 0.0;
           }
           custom_ctrl_received_.store(true);
         }
@@ -740,24 +734,19 @@ void MujocoSimulation::capture_initial_state()
     }
   }
 
-  // RSP용 arm-only 메시지 (URDF의 Actuator1-7만 포함)
+  // RSP용 메시지 (freejoint 제외한 모든 관절: 팔 + 그리퍼)
   ros_arm_joint_count_ = 0;
   for (int i = 0; i < mj_model_->njnt; i++) {
-    if (mj_model_->jnt_type[i] != mjJNT_FREE) {
-      std::string jname(mj_model_->names + mj_model_->name_jntadr[i]);
-      if (jname.substr(0, 8) == "Actuator") ros_arm_joint_count_++;
-    }
+    if (mj_model_->jnt_type[i] != mjJNT_FREE) ros_arm_joint_count_++;
   }
   ros_rsp_joint_state_msg_.name.resize(ros_arm_joint_count_);
   ros_rsp_joint_state_msg_.position.resize(ros_arm_joint_count_);
   ros_rsp_joint_state_msg_.velocity.resize(ros_arm_joint_count_);
   int arm_idx = 0;
   for (int i = 0; i < mj_model_->njnt; i++) {
-    if (mj_model_->jnt_type[i] != mjJNT_FREE) {
-      std::string jname(mj_model_->names + mj_model_->name_jntadr[i]);
-      if (jname.substr(0, 8) == "Actuator")
-        ros_rsp_joint_state_msg_.name[arm_idx++] = jname;
-    }
+    if (mj_model_->jnt_type[i] != mjJNT_FREE)
+      ros_rsp_joint_state_msg_.name[arm_idx++] =
+          std::string(mj_model_->names + mj_model_->name_jntadr[i]);
   }
 
   ros_interface_ready_ = true;
@@ -1438,11 +1427,20 @@ void MujocoSimulation::update_sim_display()
   sim_->user_texts_new_.emplace_back(mjFONT_NORMAL, mjGRID_TOPRIGHT, "Status\nSteps",
                                      status + "\n" + std::to_string(step_count_.load()));
 
-  // 더블클릭으로 body가 선택되면 click_pos 퍼블리시
+  // 더블클릭으로 body가 선택되면 퍼블리시
   int sel = pert_.select;
   if (sel > 0 && sel != last_selected_body_ && mj_data_ != nullptr) {
     const mjtNum* xpos = mj_data_->xpos + 3 * sel;
 
+    // pert_.localpos = 클릭 지점 (바디 로컬 프레임) → 월드 좌표로 변환
+    // xmat is row-major 3x3 rotation matrix: world_vec = xmat * local_vec
+    const mjtNum* body_mat = mj_data_->xmat + 9 * sel;
+    mjtNum selpnt_world[3] = {0.0, 0.0, 0.0};
+    for (int r = 0; r < 3; r++)
+      for (int c = 0; c < 3; c++)
+        selpnt_world[r] += body_mat[r * 3 + c] * pert_.localpos[c];
+
+    // click_pos: body 중심 좌표 → pick에서 물체 위치로 사용 (그리퍼 양쪽 집기)
     auto pose_msg = geometry_msgs::msg::Pose();
     pose_msg.position.x = xpos[0];
     pose_msg.position.y = xpos[1];
@@ -1450,10 +1448,11 @@ void MujocoSimulation::update_sim_display()
     pose_msg.orientation.w = 1.0;
     click_pos_pub_->publish(pose_msg);
 
+    // click_selpnt: 동일한 표면 좌표 → place에서 놓을 위치로 사용
     auto point_msg = geometry_msgs::msg::Point();
-    point_msg.x = xpos[0];
-    point_msg.y = xpos[1];
-    point_msg.z = xpos[2];
+    point_msg.x = xpos[0] + selpnt_world[0];
+    point_msg.y = xpos[1] + selpnt_world[1];
+    point_msg.z = xpos[2] + selpnt_world[2];
     click_selpnt_pub_->publish(point_msg);
   }
   last_selected_body_ = sel;

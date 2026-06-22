@@ -620,7 +620,6 @@ bool MujocoSimulation::initialize(rclcpp::Node::SharedPtr node, const std::strin
         if (msg->mode == 1) {
           std::lock_guard<std::mutex> lock(custom_ctrl_mutex_);
           for (int i = 0; i < (int)custom_ctrl_.size(); i++) {
-            // 모든 관절(팔+그리퍼): torque 필드를 ctrl로 사용 (motor actuator)
             custom_ctrl_[i] = (i < (int)msg->torque.size()) ? msg->torque[i] : 0.0;
           }
           custom_ctrl_received_.store(true);
@@ -719,7 +718,6 @@ void MujocoSimulation::capture_initial_state()
   initial_qvel_.assign(mj_data_->qvel, mj_data_->qvel + mj_model_->nv);
   initial_ctrl_.assign(mj_data_->ctrl, mj_data_->ctrl + mj_model_->nu);
 
-  // joint state 메시지 초기화 (freejoint 제외, revolute만)
   custom_ctrl_.assign(mj_model_->nu, 0.0);
   int n_revolute = 0;
   for (int i = 0; i < mj_model_->njnt; i++)
@@ -734,7 +732,6 @@ void MujocoSimulation::capture_initial_state()
     }
   }
 
-  // RSP용 메시지 (freejoint 제외한 모든 관절: 팔 + 그리퍼)
   ros_arm_joint_count_ = 0;
   for (int i = 0; i < mj_model_->njnt; i++) {
     if (mj_model_->jnt_type[i] != mjJNT_FREE) ros_arm_joint_count_++;
@@ -1143,7 +1140,7 @@ void MujocoSimulation::physics_loop()
             // run single step, let next iteration deal with timing
             mj_step(mj_model_, mj_data_);
 
-            // Publish joint states and sim_time (freejoint 제외)
+            // Publish joint states and sim_time
             if (ros_interface_ready_) {
               auto& msg     = ros_joint_state_msg_;
               auto& arm_msg = ros_rsp_joint_state_msg_;
@@ -1232,7 +1229,7 @@ void MujocoSimulation::physics_loop()
               // call mj_step
               mj_step(mj_model_, mj_data_);
 
-              // Publish joint states and sim_time (freejoint 제외)
+              // Publish joint states and sim_time
               if (ros_interface_ready_) {
                 auto& msg     = ros_joint_state_msg_;
                 auto& arm_msg = ros_rsp_joint_state_msg_;
@@ -1440,7 +1437,6 @@ void MujocoSimulation::update_sim_display()
       for (int c = 0; c < 3; c++)
         selpnt_world[r] += body_mat[r * 3 + c] * pert_.localpos[c];
 
-    // click_pos: body 중심 좌표 → pick에서 물체 위치로 사용 (그리퍼 양쪽 집기)
     auto pose_msg = geometry_msgs::msg::Pose();
     pose_msg.position.x = xpos[0];
     pose_msg.position.y = xpos[1];

@@ -29,6 +29,7 @@ private:
   rclcpp::Logger logger_ = rclcpp::get_logger("MujocoRosInterfacePlugin");
 
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_state_pub_;
+  rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr rsp_pub_;
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr sim_time_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr sim_command_pub_;
 

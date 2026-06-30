@@ -11,6 +11,8 @@ bool MujocoRosInterfacePlugin::init(rclcpp::Node::SharedPtr node, const mjModel*
 
   joint_state_pub_ = node_->create_publisher<sensor_msgs::msg::JointState>(
       "/mujoco_ros_interface/joint_states", 1);
+  rsp_pub_ = node_->create_publisher<sensor_msgs::msg::JointState>(
+      "/joint_states", 1);
   sim_time_pub_ = node_->create_publisher<std_msgs::msg::Float32>(
       "/mujoco_ros_interface/sim_time", 1);
   sim_command_pub_ = node_->create_publisher<std_msgs::msg::String>(
@@ -41,12 +43,17 @@ bool MujocoRosInterfacePlugin::init(rclcpp::Node::SharedPtr node, const mjModel*
 
   command_.resize(model->nu, 0.0);
 
-  joint_state_msg_.name.resize(model->njnt);
-  joint_state_msg_.position.resize(model->nq);
-  joint_state_msg_.velocity.resize(model->nv);
-  joint_state_msg_.effort.resize(model->nu);
+  int n_jnt = 0;
+  for (int i = 0; i < model->njnt; i++)
+    if (model->jnt_type[i] != mjJNT_FREE) n_jnt++;
+  joint_state_msg_.name.resize(n_jnt);
+  joint_state_msg_.position.resize(n_jnt);
+  joint_state_msg_.velocity.resize(n_jnt);
+  joint_state_msg_.effort.resize(n_jnt);
+  int idx = 0;
   for (int i = 0; i < model->njnt; i++) {
-    joint_state_msg_.name[i] = std::string(model->names + model->name_jntadr[i]);
+    if (model->jnt_type[i] != mjJNT_FREE)
+      joint_state_msg_.name[idx++] = std::string(model->names + model->name_jntadr[i]);
   }
 
   RCLCPP_INFO(logger_, "MujocoRosInterfacePlugin initialized. nu=%d nq=%d nv=%d",
@@ -71,13 +78,17 @@ void MujocoRosInterfacePlugin::update(const mjModel* model, mjData* data)
 
   {
     joint_state_msg_.header.stamp = node_->get_clock()->now();
-    for (int i = 0; i < model->nq; i++)
-      joint_state_msg_.position[i] = data->qpos[i];
-    for (int i = 0; i < model->nv; i++)
-      joint_state_msg_.velocity[i] = data->qvel[i];
-    for (int i = 0; i < model->nu; i++)
-      joint_state_msg_.effort[i] = data->ctrl[i];
+    int pub_idx = 0;
+    for (int i = 0; i < model->njnt; i++) {
+      if (model->jnt_type[i] != mjJNT_FREE) {
+        joint_state_msg_.position[pub_idx] = data->qpos[model->jnt_qposadr[i]];
+        joint_state_msg_.velocity[pub_idx] = data->qvel[model->jnt_dofadr[i]];
+        joint_state_msg_.effort[pub_idx]   = (pub_idx < model->nu) ? data->ctrl[pub_idx] : 0.0;
+        pub_idx++;
+      }
+    }
     joint_state_pub_->publish(joint_state_msg_);
+    rsp_pub_->publish(joint_state_msg_);
   }
 
   {
@@ -92,6 +103,7 @@ void MujocoRosInterfacePlugin::update(const mjModel* model, mjData* data)
 void MujocoRosInterfacePlugin::cleanup()
 {
   joint_state_pub_.reset();
+  rsp_pub_.reset();
   sim_time_pub_.reset();
   sim_command_pub_.reset();
   joint_set_sub_.reset();

@@ -930,19 +930,6 @@ hardware_interface::return_type MujocoSystemInterface::read(const rclcpp::Time& 
 #endif
   }
 
-  // Update plugins.
-  // Zero xfrc_applied first so plugins write fresh forces each control cycle (no undo needed).
-  // After all updates, snapshot the result into xfrc_plugin_desired_ — the physics loop reads
-  // from there so mj_copyData's viewer-force contamination never reaches the plugin buffer.
-  // TODO: Break this apart when mujoco data is separated
-  mju_zero(simulation_->control_data()->xfrc_applied, 6 * simulation_->model()->nbody);
-  for (auto& plugin : plugin_instances_)
-  {
-    plugin->update(simulation_->model(), simulation_->control_data());
-  }
-  mju_copy(simulation_->xfrc_plugin_desired().data(), simulation_->control_data()->xfrc_applied,
-           6 * simulation_->model()->nbody);
-
   return hardware_interface::return_type::OK;
 }
 
@@ -1005,6 +992,15 @@ hardware_interface::return_type MujocoSystemInterface::write(const rclcpp::Time&
       simulation_->control_data()->ctrl[actuator.mj_actuator_id] = actuator.effort_interface.command_;
     }
   }
+
+  // Update plugins after joint commands so plugin ctrl writes take priority.
+  mju_zero(simulation_->control_data()->xfrc_applied, 6 * simulation_->model()->nbody);
+  for (auto& plugin : plugin_instances_)
+  {
+    plugin->update(simulation_->model(), simulation_->control_data());
+  }
+  mju_copy(simulation_->xfrc_plugin_desired().data(), simulation_->control_data()->xfrc_applied,
+           6 * simulation_->model()->nbody);
 
   return hardware_interface::return_type::OK;
 }

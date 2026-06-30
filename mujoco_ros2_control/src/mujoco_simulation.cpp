@@ -597,35 +597,6 @@ bool MujocoSimulation::initialize(rclcpp::Node::SharedPtr node, const std::strin
   click_pos_pub_ = node_->create_publisher<geometry_msgs::msg::Pose>("/mujoco_ros/click_pos", 1);
   click_selpnt_pub_ = node_->create_publisher<geometry_msgs::msg::Point>("/mujoco_ros/click_selpnt", 1);
 
-  // mujoco_ros_interface
-  ros_joint_state_pub_ = node_->create_publisher<sensor_msgs::msg::JointState>(
-      "/mujoco_ros_interface/joint_states", 1);
-  // arm-only joint states for robot_state_publisher (URDF에 없는 gripper 조인트 제외)
-  ros_rsp_joint_state_pub_ = node_->create_publisher<sensor_msgs::msg::JointState>(
-      "/joint_states", 1);
-  ros_sim_time_pub_ = node_->create_publisher<std_msgs::msg::Float32>(
-      "/mujoco_ros_interface/sim_time", 1);
-  ros_sim_command_pub_ = node_->create_publisher<std_msgs::msg::String>(
-      "/mujoco_ros_interface/sim_command_sim2con", 1);
-  ros_sim_run_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
-      "/mujoco_ros_interface/sim_run", 1, [](const std_msgs::msg::Bool::SharedPtr) {});
-  ros_sim_command_sub_ = node_->create_subscription<std_msgs::msg::String>(
-      "/mujoco_ros_interface/sim_command_con2sim", 10,
-      [this](const std_msgs::msg::String::SharedPtr msg) {
-        RCLCPP_INFO(get_logger(), "Controller cmd: %s", msg->data.c_str());
-      });
-  ros_joint_set_sub_ = node_->create_subscription<mujoco_ros2_control_msgs::msg::JointSet>(
-      "/mujoco_ros_interface/joint_set", 1,
-      [this](const mujoco_ros2_control_msgs::msg::JointSet::SharedPtr msg) {
-        if (msg->mode == 1) {
-          std::lock_guard<std::mutex> lock(custom_ctrl_mutex_);
-          for (int i = 0; i < (int)custom_ctrl_.size(); i++) {
-            custom_ctrl_[i] = (i < (int)msg->torque.size()) ? msg->torque[i] : 0.0;
-          }
-          custom_ctrl_received_.store(true);
-        }
-      });
-
   // Time publisher will be pushed from the physics_thread_
   RCLCPP_INFO(get_logger(), "Constructing clock publisher.");
   clock_publisher_ = node_->create_publisher<rosgraph_msgs::msg::Clock>("/clock", 1);
@@ -718,40 +689,6 @@ void MujocoSimulation::capture_initial_state()
   initial_qvel_.assign(mj_data_->qvel, mj_data_->qvel + mj_model_->nv);
   initial_ctrl_.assign(mj_data_->ctrl, mj_data_->ctrl + mj_model_->nu);
 
-  custom_ctrl_.assign(mj_model_->nu, 0.0);
-  int n_revolute = 0;
-  for (int i = 0; i < mj_model_->njnt; i++)
-    if (mj_model_->jnt_type[i] != mjJNT_FREE) n_revolute++;
-  ros_joint_state_msg_.name.resize(n_revolute);
-  ros_joint_state_msg_.position.resize(n_revolute);
-  ros_joint_state_msg_.velocity.resize(n_revolute);
-  int idx = 0;
-  for (int i = 0; i < mj_model_->njnt; i++) {
-    if (mj_model_->jnt_type[i] != mjJNT_FREE) {
-      ros_joint_state_msg_.name[idx++] = std::string(mj_model_->names + mj_model_->name_jntadr[i]);
-    }
-  }
-
-  ros_arm_joint_count_ = 0;
-  for (int i = 0; i < mj_model_->njnt; i++) {
-    if (mj_model_->jnt_type[i] != mjJNT_FREE) ros_arm_joint_count_++;
-  }
-  ros_rsp_joint_state_msg_.name.resize(ros_arm_joint_count_);
-  ros_rsp_joint_state_msg_.position.resize(ros_arm_joint_count_);
-  ros_rsp_joint_state_msg_.velocity.resize(ros_arm_joint_count_);
-  int arm_idx = 0;
-  for (int i = 0; i < mj_model_->njnt; i++) {
-    if (mj_model_->jnt_type[i] != mjJNT_FREE)
-      ros_rsp_joint_state_msg_.name[arm_idx++] =
-          std::string(mj_model_->names + mj_model_->name_jntadr[i]);
-  }
-
-  ros_interface_ready_ = true;
-
-  // RESET 핸드셰이크
-  std_msgs::msg::String rst;
-  rst.data = "RESET";
-  ros_sim_command_pub_->publish(rst);
 }
 
 void MujocoSimulation::set_reset_callback(ResetCallback callback)
@@ -1038,21 +975,8 @@ void MujocoSimulation::physics_loop()
         // Apply initial state using common method
         reset_world_state(true);
 
-        // Zero out pinocchio torque commands so stale torques aren't applied on first step
-        {
-          std::lock_guard<std::mutex> ctrl_lock(custom_ctrl_mutex_);
-          std::fill(custom_ctrl_.begin(), custom_ctrl_.end(), 0.0);
-        }
-
         // Allow the same body to be re-clicked after reset
         last_selected_body_ = 0;
-
-        // Notify controller of reset
-        if (ros_sim_command_pub_) {
-          std_msgs::msg::String rst;
-          rst.data = "RESET";
-          ros_sim_command_pub_->publish(rst);
-        }
 
         // Force speed_changed to re-sync timing
         sim_->speed_changed = true;
@@ -1125,12 +1049,7 @@ void MujocoSimulation::physics_loop()
             syncSim = mj_data_->time;
             sim_->speed_changed = false;
 
-            // Apply torque commands from pinocchio controller (bypass ros2_control ctrl)
-            {
-              std::lock_guard<std::mutex> ctrl_lock(custom_ctrl_mutex_);
-              for (int i = 0; i < mj_model_->nu; i++)
-                mj_data_->ctrl[i] = (i < (int)custom_ctrl_.size()) ? custom_ctrl_[i] : 0.0;
-            }
+            mju_copy(mj_data_->ctrl, mj_data_control_->ctrl, static_cast<int>(mj_model_->nu));
             mju_copy(mj_data_->qfrc_applied, mj_data_control_->qfrc_applied, static_cast<int>(mj_model_->nu));
 
             // Restore viewer forces, then add plugin contribution on top.
@@ -1139,34 +1058,6 @@ void MujocoSimulation::physics_loop()
 
             // run single step, let next iteration deal with timing
             mj_step(mj_model_, mj_data_);
-
-            // Publish joint states and sim_time
-            if (ros_interface_ready_) {
-              auto& msg     = ros_joint_state_msg_;
-              auto& arm_msg = ros_rsp_joint_state_msg_;
-              const auto now = node_->get_clock()->now();
-              msg.header.stamp     = now;
-              arm_msg.header.stamp = now;
-              int pub_idx = 0, arm_idx = 0;
-              for (int i = 0; i < mj_model_->njnt; i++) {
-                if (mj_model_->jnt_type[i] != mjJNT_FREE) {
-                  const double qpos = mj_data_->qpos[mj_model_->jnt_qposadr[i]];
-                  const double qvel = mj_data_->qvel[mj_model_->jnt_dofadr[i]];
-                  msg.position[pub_idx] = qpos;
-                  msg.velocity[pub_idx] = qvel;
-                  pub_idx++;
-                  if (arm_idx < ros_arm_joint_count_) {
-                    arm_msg.position[arm_idx] = qpos;
-                    arm_msg.velocity[arm_idx] = qvel;
-                    arm_idx++;
-                  }
-                }
-              }
-              ros_joint_state_pub_->publish(msg);
-              ros_rsp_joint_state_pub_->publish(arm_msg);
-              std_msgs::msg::Float32 t; t.data = static_cast<float>(mj_data_->time);
-              ros_sim_time_pub_->publish(t);
-            }
 
             // Publish clock after each successful step
             publish_clock();
@@ -1214,12 +1105,7 @@ void MujocoSimulation::physics_loop()
               sim_->InjectNoise(-1);
 #endif
 
-              // Apply torque commands from pinocchio controller (bypass ros2_control ctrl)
-              {
-                std::lock_guard<std::mutex> ctrl_lock(custom_ctrl_mutex_);
-                for (int i = 0; i < mj_model_->nu; i++)
-                  mj_data_->ctrl[i] = (i < (int)custom_ctrl_.size()) ? custom_ctrl_[i] : 0.0;
-              }
+              mju_copy(mj_data_->ctrl, mj_data_control_->ctrl, static_cast<int>(mj_model_->nu));
               mju_copy(mj_data_->qfrc_applied, mj_data_control_->qfrc_applied, static_cast<int>(mj_model_->nu));
 
               // Restore viewer forces, then add plugin contribution.
@@ -1228,34 +1114,6 @@ void MujocoSimulation::physics_loop()
 
               // call mj_step
               mj_step(mj_model_, mj_data_);
-
-              // Publish joint states and sim_time
-              if (ros_interface_ready_) {
-                auto& msg     = ros_joint_state_msg_;
-                auto& arm_msg = ros_rsp_joint_state_msg_;
-                const auto now = node_->get_clock()->now();
-                msg.header.stamp     = now;
-                arm_msg.header.stamp = now;
-                int pub_idx = 0, arm_idx = 0;
-                for (int i = 0; i < mj_model_->njnt; i++) {
-                  if (mj_model_->jnt_type[i] != mjJNT_FREE) {
-                    const double qpos = mj_data_->qpos[mj_model_->jnt_qposadr[i]];
-                    const double qvel = mj_data_->qvel[mj_model_->jnt_dofadr[i]];
-                    msg.position[pub_idx] = qpos;
-                    msg.velocity[pub_idx] = qvel;
-                    pub_idx++;
-                    if (arm_idx < ros_arm_joint_count_) {
-                      arm_msg.position[arm_idx] = qpos;
-                      arm_msg.velocity[arm_idx] = qvel;
-                      arm_idx++;
-                    }
-                  }
-                }
-                ros_joint_state_pub_->publish(msg);
-                ros_rsp_joint_state_pub_->publish(arm_msg);
-                std_msgs::msg::Float32 t; t.data = static_cast<float>(mj_data_->time);
-                ros_sim_time_pub_->publish(t);
-              }
 
               // Publish clock after each successful step
               publish_clock();

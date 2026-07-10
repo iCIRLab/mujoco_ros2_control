@@ -70,10 +70,11 @@ namespace mujoco_ros2_control
  * loop can hold the sim mutex for a large fraction of a display refresh while it batches
  * steps, this can block the caller and should not be used from latency-sensitive threads.
  *
- * `copy_snapshot_data(...)` copies the most recent post-step snapshot of `mj_data_` instead.
- * The snapshot is refreshed by the physics loop and is guarded by a dedicated mutex that is
- * only ever held for the duration of a copy, so this call never waits on physics stepping.
- * This is what the hardware interface uses in `read()`.
+ * `copy_snapshot_data(...)` copies the most recent completed post-step snapshot of `mj_data_`
+ * instead. The snapshot is triple-buffered: the physics loop fills a back buffer and swaps it
+ * in with an O(1) pointer swap, so this call never waits on physics stepping or on a refresh
+ * copy that is still in flight — at the cost of possibly being served the previous completed
+ * refresh (a few timesteps stale) rather than the newest data.
  *
  * `apply_control_data(...)` will copy control inputs from the provided mjData into staging
  * buffers that the physics loop applies to `mj_data_` immediately before each step.
@@ -203,15 +204,16 @@ public:
   void copy_physics_data(mjData*& destination);
 
   /**
-   * @brief Copies the latest post-step snapshot of `mj_data_` into the provided container.
+   * @brief Copies the latest completed post-step snapshot of `mj_data_` into the provided container.
    *
    * Unlike `copy_physics_data`, this does not lock the sim mutex and therefore never waits
-   * for the physics loop to finish a stepping batch. The snapshot is refreshed by the physics
-   * loop after each outer stepping iteration (and by any authoritative data change such as a
-   * reset or `copy_physics_data`), so it is at most one physics iteration behind `mj_data_`.
+   * for the physics loop to finish a stepping batch — nor for a snapshot refresh that is in
+   * flight, since the buffers are triple-buffered and handed off with O(1) pointer swaps.
+   * The snapshot is refreshed by the physics loop on demand (and by any authoritative data
+   * change such as a reset or `copy_physics_data`); the data served is the most recent
+   * *completed* refresh, so it may trail `mj_data_` by a few timesteps.
    *
-   * @note This copies the full mjData, which can take a while for complex scenes, and
-   *       can collide with the physics loop's own refresh under the same lock. Cyclic
+   * @note This copies the full mjData, which can take a while for complex scenes. Cyclic
    *       consumers that only need robot state should use `copy_control_state` instead.
    * @note: If the destination is null it will be created.
    */
@@ -237,10 +239,12 @@ public:
   };
 
   /**
-   * @brief Copies the latest per-step control state into the provided container.
+   * @brief Copies the latest published per-step control state into the provided container.
    *
-   * The copy is under a dedicated mutex and is significantly faster than
-   * physics stepping or full-mjData copies.
+   * Wait-free with respect to the physics loop: the state is triple-buffered, so this call
+   * never blocks on an in-progress publish — it takes the most recent completed one. Because
+   * the physics loop publishes before each /clock tick, that is still synchronous with (or
+   * newer than) the tick that woke the caller.
    * This is what the hardware interface uses in `read()` and `write()`.
    */
   void copy_control_state(ControlState& destination);
@@ -286,14 +290,17 @@ private:
    * @brief Publishes the per-step control state from `mj_data_`.
    *
    * Called after every mj_step (and forward/reset), before the corresponding /clock tick.
-   * Assumes the sim mutex is held; takes the control state mutex.
+   * Fills the back buffer without any shared lock (the sim mutex serializes writers), then
+   * swaps it in under the control state mutex (O(1)). Assumes the sim mutex is held.
    */
   void publish_control_state();
 
   /**
-   * @brief Refreshes `mj_data_snapshot_` from `mj_data_`.
+   * @brief Refreshes the consumer-facing snapshot buffers from `mj_data_`.
    *
-   * Assumes the sim mutex is held; takes the data exchange mutex for the duration of the copy.
+   * Fills `snapshot_back_` without any shared lock (the sim mutex serializes writers), then
+   * swaps it into `snapshot_front_` under the data exchange mutex (O(1)). Assumes the sim
+   * mutex is held.
    */
   void refresh_data_snapshot();
 
@@ -343,9 +350,22 @@ private:
   // directly unless you are sure of what you are doing.
   mjData* mj_data_{ nullptr };
 
-  // Snapshot of mj_data_ refreshed by the physics loop after stepping. Served to consumers by
-  // copy_snapshot_data so they never have to wait on the sim mutex during a stepping batch.
-  mjData* mj_data_snapshot_{ nullptr };
+  // Triple-buffered snapshot of mj_data_, refreshed by the physics loop and served to consumers
+  // by copy_snapshot_data. The writer fills snapshot_back_ without holding any shared mutex
+  // (writer exclusivity comes from the sim mutex), then swaps it into snapshot_front_ under
+  // data_exchange_mutex_. A reader swaps snapshot_front_ into snapshot_read_ (if fresh) and
+  // copies from snapshot_read_ outside the mutex. Neither side ever waits for the other's
+  // multi-MB copy: the mutex only ever guards O(1) pointer swaps. The price is that a reader
+  // may be served the previous completed refresh instead of one that is still in flight.
+  mjData* snapshot_back_{ nullptr };
+  mjData* snapshot_front_{ nullptr };
+  mjData* snapshot_read_{ nullptr };
+  bool snapshot_fresh_{ false };
+
+  // Serializes concurrent snapshot readers (write()'s plugin refresh, the get_data service) so
+  // they cannot swap snapshot_read_ out from under each other's copy. Never taken by the
+  // physics loop. Lock order: this before data_exchange_mutex_.
+  std::mutex snapshot_reader_mutex_;
 
   // Control inputs staged by apply_control_data, applied to mj_data_ before each step.
   std::vector<mjtNum> ctrl_staged_;
@@ -361,10 +381,9 @@ private:
   std::vector<mjtNum> xfrc_viewer_capture_;  // Tracks forces from the viewer
   std::vector<mjtNum> xfrc_last_written_;    // tracks the last value written to xfrc_applied
 
-  // Guards mj_data_snapshot_ only. Its critical sections are full mjData copies, so nothing
-  // latency-critical may share this mutex. Its remaining users are the physics loop's refresh
-  // and the (latency-tolerant) full-snapshot consumers such as the plugin data refresh in
-  // write() and the get_data service. sim_mutex_, if needed, is always taken before this one.
+  // Guards only the snapshot_front_ / snapshot_fresh_ pointer swaps. Critical sections are
+  // O(1), so this mutex is never a source of latency spikes.
+  // Lock order: sim_mutex_ and snapshot_reader_mutex_ (if needed) before this one.
   std::mutex data_exchange_mutex_;
 
   // Set by copy_snapshot_data when a consumer takes the snapshot; the physics loop only runs
@@ -379,12 +398,20 @@ private:
   // Lock order: sim_mutex_ (if needed) before this one; never held with data_exchange_mutex_.
   std::mutex control_staging_mutex_;
 
-  // Per-step control state served by copy_control_state. Guarded by its own mutex, separate
-  // from data_exchange_mutex_, so the reduced control-state copies never queue behind a full
-  // mjData snapshot copy.
-  // Lock order: sim_mutex_ (if needed) before this one; never held with data_exchange_mutex_.
-  ControlState control_state_;
+  // Triple-buffered per-step control state served by copy_control_state, mirroring the
+  // snapshot buffers above: the physics loop fills control_state_back_ without a shared lock,
+  // swaps it into control_state_front_ under control_state_mutex_ (O(1) vector swaps), and a
+  // reader swaps front into control_state_read_ and copies from it outside that mutex. Because
+  // the swap happens before each step's /clock tick, a consumer woken by a tick still reads
+  // state synchronous with (or newer than) that tick — it just never blocks on a fill.
+  // Lock order: sim_mutex_ (if needed) before control_state_mutex_; never held with
+  // data_exchange_mutex_. control_state_reader_mutex_ serializes readers only.
+  ControlState control_state_back_;
+  ControlState control_state_front_;
+  ControlState control_state_read_;
+  bool control_state_fresh_{ false };
   std::mutex control_state_mutex_;
+  std::mutex control_state_reader_mutex_;
 
   // For rendering
   mjvCamera cam_;

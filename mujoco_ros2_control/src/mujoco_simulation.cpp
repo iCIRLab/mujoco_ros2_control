@@ -474,9 +474,12 @@ MujocoSimulation::~MujocoSimulation()
   {
     mj_deleteData(mj_data_);
   }
-  if (mj_data_snapshot_)
+  for (mjData* snapshot : { snapshot_back_, snapshot_front_, snapshot_read_ })
   {
-    mj_deleteData(mj_data_snapshot_);
+    if (snapshot)
+    {
+      mj_deleteData(snapshot);
+    }
   }
   if (mj_model_)
   {
@@ -650,7 +653,11 @@ bool MujocoSimulation::initialize(rclcpp::Node::SharedPtr node, const std::strin
   {
     std::unique_lock<std::recursive_mutex> lock(*sim_mutex_);
     mj_data_ = mj_makeData(mj_model_);
-    mj_data_snapshot_ = mj_makeData(mj_model_);
+    snapshot_back_ = mj_makeData(mj_model_);
+    snapshot_front_ = mj_makeData(mj_model_);
+    snapshot_read_ = mj_makeData(mj_model_);
+    snapshot_fresh_ = false;
+    control_state_fresh_ = false;
 
     // Initialize containers for data sharing
     ctrl_staged_.assign(mj_model_->nu, 0.0);
@@ -660,13 +667,16 @@ bool MujocoSimulation::initialize(rclcpp::Node::SharedPtr node, const std::strin
     xfrc_viewer_capture_.assign(6 * mj_model_->nbody, 0.0);
     xfrc_last_written_.assign(6 * mj_model_->nbody, 0.0);
 
-    if (mj_data_ && mj_data_snapshot_)
+    if (mj_data_ && snapshot_back_ && snapshot_front_ && snapshot_read_)
     {
+      // Seed all snapshot buffers so a reader that arrives before the first physics-loop
+      // refresh still sees valid initial data regardless of swap order.
+      mj_copyData(snapshot_read_, mj_model_, mj_data_);
       refresh_data_snapshot();
       publish_control_state();
     }
   }
-  if (!mj_data_ || !mj_data_snapshot_)
+  if (!mj_data_ || !snapshot_back_ || !snapshot_front_ || !snapshot_read_)
   {
     RCLCPP_FATAL(get_logger(), "Could not allocate mjData for '%s'", model_path_.c_str());
     return false;
@@ -987,8 +997,21 @@ void MujocoSimulation::copy_snapshot_data(mjData*& destination)
   }
 
   {
-    const std::lock_guard<std::mutex> lock(data_exchange_mutex_);
-    mj_copyData(destination, mj_model_, mj_data_snapshot_);
+    // Serialize readers so one reader's copy from snapshot_read_ cannot be swapped out from
+    // under it by another reader.
+    const std::lock_guard<std::mutex> reader_lock(snapshot_reader_mutex_);
+    {
+      // Take the latest completed refresh, if there is a new one. O(1) pointer swap.
+      const std::lock_guard<std::mutex> lock(data_exchange_mutex_);
+      if (snapshot_fresh_)
+      {
+        std::swap(snapshot_front_, snapshot_read_);
+        snapshot_fresh_ = false;
+      }
+    }
+    // The multi-MB copy happens outside the exchange mutex: the physics loop can publish new
+    // snapshots concurrently without either side waiting on the other.
+    mj_copyData(destination, mj_model_, snapshot_read_);
   }
 
   // Ask the physics loop for a fresh snapshot now that this one has been consumed. Data served
@@ -1008,26 +1031,47 @@ void MujocoSimulation::apply_control_data(mjData* control_data)
 
 void MujocoSimulation::refresh_data_snapshot()
 {
+  // Fill the back buffer without any shared lock: writers are serialized by the sim mutex,
+  // and no reader ever touches snapshot_back_.
+  mj_copyData(snapshot_back_, mj_model_, mj_data_);
+
   const std::lock_guard<std::mutex> lock(data_exchange_mutex_);
-  mj_copyData(mj_data_snapshot_, mj_model_, mj_data_);
+  std::swap(snapshot_back_, snapshot_front_);
+  snapshot_fresh_ = true;
 }
 
 void MujocoSimulation::publish_control_state()
 {
+  // Fill the back buffer without any shared lock: writers are serialized by the sim mutex,
+  // and no reader ever touches control_state_back_. The vectors retain capacity across
+  // publishes, so this does not allocate after the first few calls.
+  control_state_back_.time = mj_data_->time;
+  control_state_back_.qpos.assign(mj_data_->qpos, mj_data_->qpos + mj_model_->nq);
+  control_state_back_.qvel.assign(mj_data_->qvel, mj_data_->qvel + mj_model_->nv);
+  control_state_back_.act.assign(mj_data_->act, mj_data_->act + mj_model_->na);
+  control_state_back_.qfrc_actuator.assign(mj_data_->qfrc_actuator, mj_data_->qfrc_actuator + mj_model_->nv);
+  control_state_back_.sensordata.assign(mj_data_->sensordata, mj_data_->sensordata + mj_model_->nsensordata);
+  control_state_back_.ctrl.assign(mj_data_->ctrl, mj_data_->ctrl + mj_model_->nu);
+
   const std::lock_guard<std::mutex> lock(control_state_mutex_);
-  control_state_.time = mj_data_->time;
-  control_state_.qpos.assign(mj_data_->qpos, mj_data_->qpos + mj_model_->nq);
-  control_state_.qvel.assign(mj_data_->qvel, mj_data_->qvel + mj_model_->nv);
-  control_state_.act.assign(mj_data_->act, mj_data_->act + mj_model_->na);
-  control_state_.qfrc_actuator.assign(mj_data_->qfrc_actuator, mj_data_->qfrc_actuator + mj_model_->nv);
-  control_state_.sensordata.assign(mj_data_->sensordata, mj_data_->sensordata + mj_model_->nsensordata);
-  control_state_.ctrl.assign(mj_data_->ctrl, mj_data_->ctrl + mj_model_->nu);
+  std::swap(control_state_back_, control_state_front_);
+  control_state_fresh_ = true;
 }
 
 void MujocoSimulation::copy_control_state(ControlState& destination)
 {
-  const std::lock_guard<std::mutex> lock(control_state_mutex_);
-  destination = control_state_;
+  const std::lock_guard<std::mutex> reader_lock(control_state_reader_mutex_);
+  {
+    // Take the latest completed publish, if there is a new one. O(1) vector swaps.
+    const std::lock_guard<std::mutex> lock(control_state_mutex_);
+    if (control_state_fresh_)
+    {
+      std::swap(control_state_front_, control_state_read_);
+      control_state_fresh_ = false;
+    }
+  }
+  // Copy outside the swap mutex, so the physics loop can keep publishing without waiting.
+  destination = control_state_read_;
 }
 
 void MujocoSimulation::apply_staged_control_inputs()

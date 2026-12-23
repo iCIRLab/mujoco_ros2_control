@@ -562,9 +562,35 @@ bool MujocoSimulation::initialize(rclcpp::Node::SharedPtr node, const std::strin
         glfwSetWindowIcon(glfwGetCurrentContext(), 1, &icon);
       }
 
-      // Set glfw window size to max size of the primary monitor
+      // Window size. Defaults to the full primary monitor, which is what this
+      // always did. On a single-screen setup that buries every other window, so
+      // 'window_scale' shrinks it to a fraction of the monitor and
+      // 'window_width'/'window_height' override with exact pixels.
       const GLFWvidmode* mode = glfwGetVideoMode(glfwGetPrimaryMonitor());
-      glfwSetWindowSize(glfwGetCurrentContext(), mode->width, mode->height);
+      const double scale = node_->has_parameter("window_scale")
+                               ? node_->get_parameter("window_scale").as_double()
+                               : node_->declare_parameter<double>("window_scale", 1.0);
+      // ROS 정수 파라미터는 int64_t라 그대로 쓰면 -Wconversion에 걸린다.
+      const int req_w = static_cast<int>(node_->has_parameter("window_width")
+                                             ? node_->get_parameter("window_width").as_int()
+                                             : node_->declare_parameter<int>("window_width", 0));
+      const int req_h = static_cast<int>(node_->has_parameter("window_height")
+                                             ? node_->get_parameter("window_height").as_int()
+                                             : node_->declare_parameter<int>("window_height", 0));
+      const int win_w = req_w > 0 ? req_w : static_cast<int>(mode->width * scale);
+      const int win_h = req_h > 0 ? req_h : static_cast<int>(mode->height * scale);
+      RCLCPP_INFO(get_logger(), "MuJoCo window: %dx%d (monitor %dx%d)", win_w, win_h, mode->width,
+                  mode->height);
+      glfwSetWindowSize(glfwGetCurrentContext(), win_w, win_h);
+      // Window position. Negative (default) leaves it to the window manager.
+      const int win_x = static_cast<int>(node_->has_parameter("window_x")
+                                             ? node_->get_parameter("window_x").as_int()
+                                             : node_->declare_parameter<int>("window_x", -1));
+      const int win_y = static_cast<int>(node_->has_parameter("window_y")
+                                             ? node_->get_parameter("window_y").as_int()
+                                             : node_->declare_parameter<int>("window_y", -1));
+      if (win_x >= 0 && win_y >= 0)
+        glfwSetWindowPos(glfwGetCurrentContext(), win_x, win_y);
 
       // Hide UI panels programmatically
       sim_->ui0_enable = false;  // Hide left panel
@@ -707,6 +733,10 @@ void MujocoSimulation::start_physics_thread()
   {
     sim_->opt.sitegroup[i] = 0;
   }
+  // 충돌 지오메트리(group 2)도 처음엔 끈다. 이 저장소의 씬들은 class="cls" 를 group 2 로
+  // 두는데, 반투명 껍데기가 로봇 위에 겹쳐 보여서 자세를 눈으로 확인하기 어렵다.
+  // 사이트와 마찬가지로 뷰어에서 '2' 키로 다시 켤 수 있다.
+  sim_->opt.geomgroup[2] = 0;
 
   // When the interface is activated, we start the physics engine.
   physics_thread_ = std::thread([this]() {
@@ -1266,13 +1296,12 @@ void MujocoSimulation::update_sim_display()
   }
 
   // Only write user_texts_new_ when the render thread has consumed the previous
-  // update (newtextrequest == 0). Use compare_exchange to atomically claim the
-  // slot: if it fails, the render thread hasn't swapped yet, so skip this
-  // update — the display will be refreshed on the next physics step instead.
-  // This avoids a data race: the render thread swaps user_texts_new_ (without
-  // holding any mutex) while we clear/populate it.
-  int expected = 0;
-  if (!sim_->newtextrequest.compare_exchange_strong(expected, 1))
+  // update (newtextrequest == 0), and raise the flag only AFTER the vector is
+  // filled. The render thread swaps user_texts_new_ (without holding any mutex)
+  // as soon as it sees newtextrequest == 1. Raising the flag first (the old
+  // compare_exchange 0 -> 1 before clear/emplace) let it swap while we were
+  // still writing -> heap corruption, segfault in __libc_free here (2026-12-01).
+  if (sim_->newtextrequest.load() != 0)
   {
     return;  // render thread hasn't consumed the last update yet, skip
   }
@@ -1281,13 +1310,14 @@ void MujocoSimulation::update_sim_display()
   sim_->user_texts_new_.clear();
   sim_->user_texts_new_.emplace_back(mjFONT_NORMAL, mjGRID_TOPRIGHT, "Status\nSteps",
                                      status + "\n" + std::to_string(step_count_.load()));
+  sim_->newtextrequest.store(1);
 
   // 더블클릭으로 body가 선택되면 퍼블리시
   int sel = pert_.select;
   if (sel > 0 && sel != last_selected_body_ && mj_data_ != nullptr) {
     const mjtNum* xpos = mj_data_->xpos + 3 * sel;
 
-    // pert_.localpos = 클릭 지점 (바디 로컬 프레임) → 월드 좌표로 변환
+    // pert_.localpos = 클릭 지점(바디 로컬 프레임)을 월드 좌표로 변환
     // xmat is row-major 3x3 rotation matrix: world_vec = xmat * local_vec
     const mjtNum* body_mat = mj_data_->xmat + 9 * sel;
     mjtNum selpnt_world[3] = {0.0, 0.0, 0.0};
@@ -1302,7 +1332,7 @@ void MujocoSimulation::update_sim_display()
     pose_msg.orientation.w = 1.0;
     click_pos_pub_->publish(pose_msg);
 
-    // click_selpnt: 동일한 표면 좌표 → place에서 놓을 위치로 사용
+    // click_selpnt: 동일한 표면 좌표, place에서 놓을 위치로 사용
     auto point_msg = geometry_msgs::msg::Point();
     point_msg.x = xpos[0] + selpnt_world[0];
     point_msg.y = xpos[1] + selpnt_world[1];

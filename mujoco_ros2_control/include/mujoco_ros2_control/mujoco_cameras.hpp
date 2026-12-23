@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <atomic>
 #include <mutex>
 #include <thread>
@@ -47,6 +48,10 @@ struct CameraData
   std::string info_topic;
   std::string image_topic;
   std::string depth_topic;
+  // 깊이를 실제로 낼지. ros2_control 의 <sensor> 에 depth_topic 이 없으면 false 다.
+  // 아무도 안 쓰는 깊이를 굽는 값이 싸지 않다 - 848x480 기준 매 프레임 픽셀 40만개
+  // 선형화 루프 + 상하 반전 복사 + 1.6MB 발행이다.
+  bool publish_depth = false;
 
   uint32_t width;
   uint32_t height;
@@ -133,6 +138,17 @@ private:
 
   // Camera processing thread
   std::thread rendering_thread_;
+
+  // 렌더 루프 단계별 누적 시간 [s]. 2초마다 한 줄 내고 비운다.
+  size_t diag_n_ = 0;
+  double diag_lock_ = 0.0;
+  double diag_copy_ = 0.0;
+  double diag_scene_ = 0.0;
+  double diag_render_ = 0.0;
+  double diag_read_ = 0.0;
+  double diag_post_ = 0.0;
+  double diag_publish_ = 0.0;
+  std::chrono::steady_clock::time_point diag_last_report_ = std::chrono::steady_clock::now();
   std::atomic_bool publish_images_;
 };
 

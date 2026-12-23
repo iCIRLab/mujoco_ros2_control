@@ -63,7 +63,10 @@ void MujocoCameras::register_cameras(const hardware_interface::HardwareInfo& har
       camera.frame_name = camera_info.parameters.at("frame_name");
       camera.info_topic = camera_info.parameters.at("info_topic");
       camera.image_topic = camera_info.parameters.at("image_topic");
-      camera.depth_topic = camera_info.parameters.at("depth_topic");
+      // depth_topic 은 선택이다. 없으면 깊이를 굽지도 내보내지도 않는다.
+      const auto depth_it = camera_info.parameters.find("depth_topic");
+      camera.publish_depth = depth_it != camera_info.parameters.end();
+      if (camera.publish_depth) camera.depth_topic = depth_it->second;
     }
     // Otherwise set default values for the frame and topics.
     else
@@ -72,6 +75,7 @@ void MujocoCameras::register_cameras(const hardware_interface::HardwareInfo& har
       camera.info_topic = camera.name + "/camera_info";
       camera.image_topic = camera.name + "/color";
       camera.depth_topic = camera.name + "/depth";
+      camera.publish_depth = true;
     }
 
     RCLCPP_INFO(node_->get_logger(), "Adding camera: '%s'", cam_name);
@@ -81,9 +85,15 @@ void MujocoCameras::register_cameras(const hardware_interface::HardwareInfo& har
     RCLCPP_INFO(node_->get_logger(), "    depth_topic: '%s'", camera.depth_topic.c_str());
 
     // Configure publishers
-    camera.camera_info_pub = node_->create_publisher<sensor_msgs::msg::CameraInfo>(camera.info_topic, 1);
-    camera.image_pub = node_->create_publisher<sensor_msgs::msg::Image>(camera.image_topic, 1);
-    camera.depth_image_pub = node_->create_publisher<sensor_msgs::msg::Image>(camera.depth_topic, 1);
+    // ⚠ 카메라 스트림은 SensorDataQoS(best-effort) 로 낸다. 기본 RELIABLE 이면
+    // 구독자(예: NLF 추론을 도는 뷰어)가 못 따라갈 때 DDS writer 가 이 스레드를
+    // 붙잡고, 그게 그대로 영상 버벅임이 된다. 놓친 프레임은 버리는 편이 맞다.
+    // 구독하는 쪽도 같은 QoS 여야 매칭된다(wrist_cam_viewer.py 참고).
+    const auto image_qos = rclcpp::SensorDataQoS();
+    camera.camera_info_pub = node_->create_publisher<sensor_msgs::msg::CameraInfo>(camera.info_topic, image_qos);
+    camera.image_pub = node_->create_publisher<sensor_msgs::msg::Image>(camera.image_topic, image_qos);
+    if (camera.publish_depth)
+      camera.depth_image_pub = node_->create_publisher<sensor_msgs::msg::Image>(camera.depth_topic, image_qos);
 
     // Setup containers for color image data
     camera.image.header.frame_id = camera.frame_name;
@@ -205,25 +215,43 @@ void MujocoCameras::update_loop()
 
 void MujocoCameras::update()
 {
+  // 단계별 소요 시간. 카메라가 설정한 주기를 못 낼 때, 원인이 잠금 대기인지
+  // 장면 구성인지 GPU 읽기인지 발행인지는 이 네 숫자로만 갈린다.
+  using clock = std::chrono::steady_clock;
+  const auto t_begin = clock::now();
+
   // Rendering is done offscreen
   mjr_setBuffer(mjFB_OFFSCREEN, &mjr_con_);
 
   // Step 1: Lock the sim and copy data for use in all camera rendering.
   {
     std::unique_lock<std::recursive_mutex> lock(*sim_mutex_);
+    diag_lock_ += std::chrono::duration<double>(clock::now() - t_begin).count();
     mjv_copyData(mj_camera_data_, mj_model_, mj_data_);
   }
+  const auto t_copied = clock::now();
+  diag_copy_ += std::chrono::duration<double>(t_copied - t_begin).count();
 
   // Step 2: Render the scene and copy images to relevant camera data containers.
   for (auto& camera : cameras_)
   {
     // Render scene
     mjv_updateScene(mj_model_, mj_camera_data_, &mjv_opt_, NULL, &camera.mjv_cam, mjCAT_ALL, &mjv_scn_);
+    const auto t_scene = clock::now();
+    diag_scene_ += std::chrono::duration<double>(t_scene - t_copied).count();
     mjr_render(camera.viewport, &mjv_scn_, &mjr_con_);
+    diag_render_ += std::chrono::duration<double>(clock::now() - t_scene).count();
 
     // Copy image into relevant buffers
-    mjr_readPixels(camera.image_buffer.data(), camera.depth_buffer.data(), camera.viewport, &mjr_con_);
+    // 깊이를 안 낼 때는 깊이 버퍼 읽기까지 건너뛴다. mjr_readPixels 는 NULL 을 받는다.
+    // glReadPixels 는 GPU->CPU 동기 전송이라 젯슨처럼 읽기 대역이 좁은 데서 제일 비싸다.
+    const auto t_pre_read = clock::now();
+    mjr_readPixels(camera.image_buffer.data(),
+                   camera.publish_depth ? camera.depth_buffer.data() : nullptr,
+                   camera.viewport, &mjr_con_);
+    diag_read_ += std::chrono::duration<double>(clock::now() - t_pre_read).count();
   }
+  const auto t_read = clock::now();
 
   // Step 3: Adjust the images and copy depth data.
   const float near = static_cast<float>(mj_model_->vis.map.znear * mj_model_->stat.extent);
@@ -231,20 +259,25 @@ void MujocoCameras::update()
   const float depth_scale = 1.0f - near / far;
   for (auto& camera : cameras_)
   {
-    // Fix non-linear projections in the depth image and flip the data.
-    // https://github.com/google-deepmind/mujoco/blob/3.4.0/python/mujoco/renderer.py#L190
-    for (uint32_t h = 0; h < camera.height; h++)
+    // 깊이를 안 낼 때는 이 블록을 통째로 건너뛴다 - 848x480 이면 픽셀 40만개
+    // 선형화 루프 + 1.6MB 복사라 공짜가 아니다.
+    if (camera.publish_depth)
     {
-      for (uint32_t w = 0; w < camera.width; w++)
+      // Fix non-linear projections in the depth image and flip the data.
+      // https://github.com/google-deepmind/mujoco/blob/3.4.0/python/mujoco/renderer.py#L190
+      for (uint32_t h = 0; h < camera.height; h++)
       {
-        auto idx = h * camera.width + w;
-        auto idx_flipped = (camera.height - 1 - h) * camera.width + w;
-        camera.depth_buffer[idx] = near / (1.0f - camera.depth_buffer[idx] * (depth_scale));
-        camera.depth_buffer_flipped[idx_flipped] = camera.depth_buffer[idx];
+        for (uint32_t w = 0; w < camera.width; w++)
+        {
+          auto idx = h * camera.width + w;
+          auto idx_flipped = (camera.height - 1 - h) * camera.width + w;
+          camera.depth_buffer[idx] = near / (1.0f - camera.depth_buffer[idx] * (depth_scale));
+          camera.depth_buffer_flipped[idx_flipped] = camera.depth_buffer[idx];
+        }
       }
+      // Copy flipped data into the depth image message, floats -> unsigned chars
+      std::memcpy(&camera.depth_image.data[0], camera.depth_buffer_flipped.data(), camera.depth_image.data.size());
     }
-    // Copy flipped data into the depth image message, floats -> unsigned chars
-    std::memcpy(&camera.depth_image.data[0], camera.depth_buffer_flipped.data(), camera.depth_image.data.size());
 
     // OpenGL's coordinate system's origin is in the bottom left, so we invert the images row-by-row
     auto row_size = camera.width * 3;
@@ -257,17 +290,46 @@ void MujocoCameras::update()
   }
 
   // Step 4: Publish the images.
+  //
+  // 스탬프는 발행 시각(node_->now())이 아니라 그림이 찍힌 순간, 즉 Step 1 에서
+  // 복사해 둔 mjData 의 시뮬 시각이다. 렌더 + 픽셀 읽기 + 후처리에 걸린 시간만큼
+  // 뒤로 밀린 시각을 붙이면, 소비자가 그 스탬프로 TF 를 조회했을 때 이미 조금 움직인
+  // 뒤의 카메라 포즈를 받아 오버레이가 영상과 어긋난다. 팔이 빠르게 움직일 때 그
+  // 차이가 눈에 보인다.
+  const auto t_post = clock::now();
+  diag_post_ += std::chrono::duration<double>(t_post - t_read).count();
+  const auto time = rclcpp::Time(static_cast<int64_t>(mj_camera_data_->time * 1e9), RCL_ROS_TIME);
   for (auto& camera : cameras_)
   {
-    // Publish images and camera info
-    const auto time = node_->now();
     camera.image.header.stamp = time;
-    camera.depth_image.header.stamp = time;
     camera.camera_info.header.stamp = time;
 
     camera.image_pub->publish(camera.image);
-    camera.depth_image_pub->publish(camera.depth_image);
     camera.camera_info_pub->publish(camera.camera_info);
+    if (camera.publish_depth)
+    {
+      camera.depth_image.header.stamp = time;
+      camera.depth_image_pub->publish(camera.depth_image);
+    }
+  }
+
+  const auto t_end = clock::now();
+  diag_publish_ += std::chrono::duration<double>(t_end - t_post).count();
+  ++diag_n_;
+  const double elapsed = std::chrono::duration<double>(t_end - diag_last_report_).count();
+  if (elapsed >= 2.0)
+  {
+    const double n = static_cast<double>(diag_n_);
+    RCLCPP_DEBUG(node_->get_logger(),
+                "카메라 렌더 진단: %.1fHz | 잠금대기 %.0fms 복사 %.0fms 장면 %.0fms "
+                "렌더 %.0fms 픽셀읽기 %.0fms 후처리 %.0fms 발행 %.0fms",
+                n / elapsed, diag_lock_ / n * 1e3, diag_copy_ / n * 1e3, diag_scene_ / n * 1e3,
+                diag_render_ / n * 1e3, diag_read_ / n * 1e3, diag_post_ / n * 1e3,
+                diag_publish_ / n * 1e3);
+    diag_n_ = 0;
+    diag_lock_ = diag_copy_ = diag_scene_ = diag_render_ = 0.0;
+    diag_read_ = diag_post_ = diag_publish_ = 0.0;
+    diag_last_report_ = t_end;
   }
 }
 

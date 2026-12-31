@@ -71,8 +71,14 @@ public:
    * @param mujoco_model MuJoCo model for the simulation
    * @param lidar_publish_rate The rate to publish all camera images, for now all images are published at the same rate.
    */
-  explicit MujocoLidar(rclcpp::Node::SharedPtr node, std::recursive_mutex* sim_mutex, mjData* mujoco_data,
-                       mjModel* mujoco_model, double lidar_publish_rate);
+  explicit MujocoLidar(
+    rclcpp::Node::SharedPtr node,
+    std::recursive_mutex* sim_mutex, 
+    mjData* mujoco_data,
+    mjModel* mujoco_model, 
+    double lidar_publish_rate,
+    bool raycast_on_publish = true
+  );
 
   /**
    * @brief Starts the lidar processing thread in the background.
@@ -115,6 +121,7 @@ private:
 
   // LaserScan publishing rate in Hz
   double lidar_publish_rate_;
+  bool raycast_on_publish_;
 
   // Rendering options for the cameras, currently hard coded to defaults
   mjvOption mjv_opt_;

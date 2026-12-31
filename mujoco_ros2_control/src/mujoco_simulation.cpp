@@ -712,6 +712,13 @@ void MujocoSimulation::start_physics_thread()
   physics_thread_ = std::thread([this]() {
     // Load the simulation and do an initial forward pass
     RCLCPP_INFO(get_logger(), "Starting the MuJoCo physics thread...");
+    // Forward pass before the viewer loads the model: sim_->Load() blocks until the render thread
+    // has loaded the scene, which takes seconds for a large world, and the lidar and camera threads
+    // read site poses in the meantime (all zero before the first mj_forward).
+    {
+      const std::unique_lock<std::recursive_mutex> lock(*sim_mutex_);
+      mj_forward(mj_model_, mj_data_);
+    }
     if (this->headless_)
     {
       const std::unique_lock<std::recursive_mutex> lock(*sim_mutex_);
@@ -790,7 +797,7 @@ void MujocoSimulation::reset_world_state(bool fill_initial_state)
   mj_forward(mj_model_, mj_data_);
 
   // Copy to control data for reads - this ensures the physics loop uses the reset state
-  mj_copyData(mj_data_control_, mj_model_, mj_data_);
+  copy_to_control();
 
   // Delegate HW-side bookkeeping (PID resets, command/state interface sync, etc.)
   if (reset_callback_)
@@ -928,6 +935,14 @@ void MujocoSimulation::step_simulation_callback(
 }
 
 // simulate in background thread (while rendering in main thread)
+void MujocoSimulation::copy_to_control()
+{
+  // mj_copyData는 구조체를 통째로 복사한 뒤 배열 주소를 다시 맞춘다. 그 사이에 read()/write()가
+  // control 데이터를 읽으면 주소가 섞이므로, 복사하는 동안 control_mutex_로 막는다.
+  const std::lock_guard<std::mutex> lock(control_mutex_);
+  mj_copyData(mj_data_control_, mj_model_, mj_data_);
+}
+
 void MujocoSimulation::physics_loop()
 {
   // cpu-sim synchronization point
@@ -1145,7 +1160,7 @@ void MujocoSimulation::physics_loop()
           if (stepped)
           {
             // Update the control's read buffers if the data has changed
-            mj_copyData(mj_data_control_, mj_model_, mj_data_);
+            copy_to_control();
 
             // Restore viewer + plugin into mj_data_->xfrc_applied so mjv_updateScene (which
             // reads it before zeroing) shows plugin force arrows in the native viewer.
@@ -1195,7 +1210,7 @@ void MujocoSimulation::physics_loop()
             }
             else
             {
-              mj_copyData(mj_data_control_, mj_model_, mj_data_);
+              copy_to_control();
 
               // TODO: Cleanup when mujoco data is split
               mju_copy(mj_data_->xfrc_applied, xfrc_viewer_capture_.data(), nbody6);
@@ -1217,7 +1232,7 @@ void MujocoSimulation::physics_loop()
           }
           else
           {
-            mj_copyData(mj_data_control_, mj_model_, mj_data_);
+            copy_to_control();
 
             // TODO: Cleanup when mujoco data is split
             mju_copy(mj_data_->xfrc_applied, xfrc_viewer_capture_.data(), nbody6);

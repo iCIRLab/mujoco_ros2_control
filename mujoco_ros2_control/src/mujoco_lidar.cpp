@@ -112,12 +112,13 @@ std::optional<LidarData> get_lidar_data(const hardware_interface::HardwareInfo& 
 }
 
 MujocoLidar::MujocoLidar(rclcpp::Node::SharedPtr node, std::recursive_mutex* sim_mutex, mjData* mujoco_data,
-                         mjModel* mujoco_model, double lidar_publish_rate)
+                         mjModel* mujoco_model, double lidar_publish_rate, bool raycast_on_publish)
   : node_(node)
   , sim_mutex_(sim_mutex)
   , mj_data_(mujoco_data)
   , mj_model_(mujoco_model)
   , lidar_publish_rate_(lidar_publish_rate)
+  , raycast_on_publish_(raycast_on_publish)
 {
 }
 
@@ -242,38 +243,57 @@ void MujocoLidar::update_loop()
 
 void MujocoLidar::update()
 {
-  // Step 1: Lock the sim and copy only the sensordata
+  rclcpp::Time scan_stamp;
+
   {
     std::unique_lock<std::recursive_mutex> lock(*sim_mutex_);
-    std::memcpy(mj_lidar_data_.data(), mj_data_->sensordata, mj_lidar_data_.size() * sizeof(mjtNum));
+    scan_stamp = node_->now();
+
+    if (raycast_on_publish_)
+    {
+      for (int i = 0; i < mj_model_->nsensor; ++i)
+      {
+        const int site = mj_model_->sensor_objid[i];
+        const mjtNum* origin = mj_data_->site_xpos + 3 * site;
+        const mjtNum* rotation = mj_data_->site_xmat + 9 * site;
+
+        // 라이다 site의 로컬 +Z축을 월드 좌표에서의 광선 방향으로 사용한다.
+        const mjtNum direction[3] = {
+          rotation[2], rotation[5], rotation[8]
+        };
+
+        // 첫 mj_forward 전에는 site_xmat가 0이라 방향이 0벡터다. mj_ray는 이때 mju_error로
+        // 프로세스를 죽이므로, 그 광선은 측정 없음(-1)으로 둔다.
+        if (mju_norm3(direction) < mjMINVAL)
+        {
+          mj_lidar_data_[mj_model_->sensor_adr[i]] = -1;
+          continue;
+        }
+
+        mj_lidar_data_[mj_model_->sensor_adr[i]] = mj_ray(
+            mj_model_, mj_data_, origin, direction, nullptr, 1,
+            mj_model_->site_bodyid[site], nullptr);
+      }
+    }
+    else
+    {
+      std::memcpy(mj_lidar_data_.data(), mj_data_->sensordata,
+                  mj_lidar_data_.size() * sizeof(mjtNum));
+    }
   }
 
-  // Step 2: Copy sensor information for lidar to the relevant containers, filtering as needed
-  // TODO: This could be more efficient if we made assumptions about sensor data for a specific lidar
-  //       sensor being contiguous in sensordata. However, we haven't noted any issues with this
-  //       as is, and it is objectively more flexible. Leaving it for now.
   for (auto& lidar : lidar_sensors_)
   {
-    RCLCPP_DEBUG(node_->get_logger(), "Lidar Sensor: '%s'", lidar.name.c_str());
     for (size_t idx = 0; idx < lidar.sensor_indexes.size(); ++idx)
     {
-      const auto& i = lidar.sensor_indexes[idx];
-      auto range = mj_lidar_data_[i];
-      lidar.laser_scan_msg.ranges[idx] = static_cast<float>(range);
-      RCLCPP_DEBUG(node_->get_logger(), "  sensor_indexes[%zu] = %d - %f", idx, lidar.sensor_indexes[idx],
-                   mj_lidar_data_[i]);
+      const auto range = static_cast<float>(
+          mj_lidar_data_[lidar.sensor_indexes[idx]]);
+
+      lidar.laser_scan_msg.ranges[idx] =
+          (range < lidar.range_min || range > lidar.range_max) ? -1.0f : range;
     }
 
-    // Apply range limits to the copied data
-    std::transform(lidar.laser_scan_msg.ranges.begin(), lidar.laser_scan_msg.ranges.end(),
-                   lidar.laser_scan_msg.ranges.begin(),
-                   [&](auto range) { return (range < lidar.range_min || range > lidar.range_max) ? -1.0 : range; });
-  }
-
-  // Step 3: Publish messages
-  for (auto& lidar : lidar_sensors_)
-  {
-    lidar.laser_scan_msg.header.stamp = node_->now();
+    lidar.laser_scan_msg.header.stamp = scan_stamp;
     lidar.scan_pub->publish(lidar.laser_scan_msg);
   }
 }

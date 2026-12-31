@@ -157,6 +157,19 @@ public:
   }
 
   /**
+   * @brief control_data()를 만지는 동안 잡는 잠금.
+   *
+   * 물리 스레드가 mj_copyData로 control 데이터를 덮어쓰는 동안에는 그 배열 주소(qpos 등)가
+   * 잠깐 원본 mj_data_의 주소로 바뀐다. read()/write()가 그 순간에 읽으면 주소가 섞여
+   * 메모리를 덮어쓰므로, 복사와 read()/write()를 이 잠금으로 서로 막는다.
+   * 잠그는 순서는 항상 mutex() → control_mutex() (반대로 잡지 않는다).
+   */
+  std::mutex& control_mutex()
+  {
+    return control_mutex_;
+  }
+
+  /**
    * @brief Accessor for the mutex which locks access to the data and model.
    */
   std::recursive_mutex& mutex() const
@@ -186,6 +199,11 @@ private:
    * @brief Loops the physics simulation until asked to terminate.
    */
   void physics_loop();
+
+  /**
+   * @brief mj_data_를 control 데이터로 복사한다 (control_mutex_를 잡고).
+   */
+  void copy_to_control();
 
   /**
    * @brief Publish the current sim time to /clock.
@@ -226,6 +244,7 @@ private:
 
   // Data container for control data
   mjData* mj_data_control_{ nullptr };
+  std::mutex control_mutex_;  ///< mj_data_control_ 복사와 read()/write()를 서로 막는다
 
   // TODO: Conslidate the control and these buffer to provide consistent, clear access for
   //       for mujoco data.

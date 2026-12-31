@@ -325,6 +325,9 @@ MujocoSystemInterface::on_init(const hardware_interface::HardwareComponentInterf
   const auto lidar_publish_rate =
       std::stod(get_hardware_parameter(get_hardware_info(), "lidar_publish_rate").value_or("5.0"));
 
+  const bool lidar_raycast_on_publish = hardware_interface::parse_bool(
+    get_hardware_parameter(get_hardware_info(), "lidar_raycast_on_publish").value_or("false"));
+  
   // Check for headless mode
   const bool headless =
       hardware_interface::parse_bool(get_hardware_parameter(get_hardware_info(), "headless").value_or("false"));
@@ -480,7 +483,7 @@ MujocoSystemInterface::on_init(const hardware_interface::HardwareComponentInterf
   // Configure Lidar sensors
   RCLCPP_INFO(get_logger(), "Initializing lidar...");
   lidar_sensors_ = std::make_unique<MujocoLidar>(get_node(), &simulation_->mutex(), simulation_->data(),
-                                                 simulation_->model(), lidar_publish_rate);
+                                                 simulation_->model(), lidar_publish_rate, lidar_raycast_on_publish);
   if (!lidar_sensors_->register_lidar(get_hardware_info()))
   {
     RCLCPP_INFO(get_logger(), "Failed to initialize lidar, exiting...");
@@ -500,6 +503,31 @@ MujocoSystemInterface::on_init(const hardware_interface::HardwareComponentInterf
       static_cast<unsigned long>(1.0 / simulation_->model()->opt.timestep), simulation_->model()->opt.timestep,
       static_cast<unsigned long>(get_hardware_info().rw_rate));
 #endif
+
+  if (lidar_raycast_on_publish) 
+  {
+    auto* model = simulation_->model();
+    bool rangefinders_only = model->nsensor > 0;
+
+    for (int i = 0; i < model->nsensor; ++i) 
+    {
+      if (model->sensor_type[i] != mjSENS_RANGEFINDER ||
+          model->sensor_objtype[i] != mjOBJ_SITE)
+      {
+        rangefinders_only = false;
+        break;
+      }
+    }
+
+    if (!rangefinders_only)
+    {
+      RCLCPP_ERROR(get_logger(),
+                  "lidar_raycast_on_publish requires a rangefinder-only sensor model");
+      return hardware_interface::CallbackReturn::FAILURE;
+    }
+
+    model->opt.disableflags |= mjDSBL_SENSOR;
+  }
 
   // Start the physics thread.
   simulation_->start_physics_thread();
@@ -839,6 +867,9 @@ MujocoSystemInterface::perform_command_mode_switch(const std::vector<std::string
 
 hardware_interface::return_type MujocoSystemInterface::read(const rclcpp::Time& time, const rclcpp::Duration& /*period*/)
 {
+  // 물리 스레드가 control 데이터를 덮어쓰는 중에는 읽지 않는다 (MujocoSimulation::control_mutex 참고)
+  const std::lock_guard<std::mutex> control_lock(simulation_->control_mutex());
+
   // Joint states
   actuator_state_msg_.header.stamp = time;
   actuator_state_msg_.position.clear();
@@ -936,6 +967,9 @@ hardware_interface::return_type MujocoSystemInterface::read(const rclcpp::Time& 
 hardware_interface::return_type MujocoSystemInterface::write(const rclcpp::Time& /*time*/,
                                                              const rclcpp::Duration& period)
 {
+  // 물리 스레드가 control 데이터를 덮어쓰는 중에는 쓰지 않는다 (플러그인 update 포함)
+  const std::lock_guard<std::mutex> control_lock(simulation_->control_mutex());
+
   // Update mimic joints
   for (auto& joint : urdf_joint_data_)
   {
